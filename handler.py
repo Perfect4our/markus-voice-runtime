@@ -10,15 +10,21 @@ import tarfile
 import time
 from pathlib import Path
 
+os.environ.setdefault("TORCHINDUCTOR_CACHE_DIR", "/tmp/torchinductor_root")
+os.environ.setdefault("TRITON_CACHE_DIR", "/tmp/triton_cache")
+os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
+os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "1")
+
 import runpod
 import soundfile as sf
 import torch
 
+torch.set_float32_matmul_precision("high")
+
 REPO = os.environ.get("VT_REPO", "Adenshepard/markus-voices")
 REVISION = os.environ.get("VT_REVISION", "")
-DEFAULT_BATCH = int(os.environ.get("VT_BATCH", "2"))
 
-STATE = {"warmed": set()}
+STATE = {"warmed": set(), "cache_pulled": set()}
 
 
 def ssh_for(name, var):
@@ -40,6 +46,43 @@ def pull(host, ssh, src, dest, tries=5):
     return False
 
 
+def cache_name(gpu, batch):
+    return f"inductor-{gpu}-v2-b{batch}.tgz"
+
+
+def pull_cache(batch):
+    if batch in STATE["cache_pulled"]:
+        return False
+    STATE["cache_pulled"].add(batch)
+    fname = cache_name(STATE["gpu"], batch)
+    dest = Path("/workspace/cache") / fname
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if pull(STATE["host"], STATE["ssh"], f"cache/gpu/{fname}", dest, tries=1):
+        with tarfile.open(dest, "r:gz") as t:
+            t.extractall(Path("/tmp"), filter="tar")
+        dest.unlink(missing_ok=True)
+        return True
+    return False
+
+
+def save_cache(batch):
+    try:
+        fname = cache_name(STATE["gpu"], batch)
+        tar = Path("/workspace/cache") / fname
+        tar.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tar, "w:gz", compresslevel=3) as t:
+            if Path("/tmp/torchinductor_root").exists():
+                t.add("/tmp/torchinductor_root", arcname="torchinductor_root")
+            if Path("/tmp/triton_cache").exists():
+                t.add("/tmp/triton_cache", arcname="triton_cache")
+        up = ssh_for("vt_cache", "VT_CACHE_KEY")
+        done = subprocess.run(["rsync", "-a", "-e", up, str(tar), f"{STATE['host']}:{fname}"]).returncode == 0
+        tar.unlink(missing_ok=True)
+        print(f"compile cache {fname} {'saved' if done else 'not saved'}", flush=True)
+    except Exception as e:
+        print(f"compile cache save skipped: {e}", flush=True)
+
+
 def boot():
     started = time.time()
     w = Path("/workspace")
@@ -47,8 +90,6 @@ def boot():
     host = f"vtserve@{os.environ['VT_FETCH_HOST']}"
     ssh = ssh_for("vt_fetch", "VT_FETCH_KEY")
     gpu = re.sub(r"[^a-z0-9]+", "-", torch.cuda.get_device_name(0).lower()).strip("-")
-    gpu_cache_b2 = f"inductor-{gpu}-b2.tar"
-    gpu_cache_b1 = f"inductor-{gpu}.tar"
 
     def fetch_hf():
         from huggingface_hub import snapshot_download
@@ -70,23 +111,14 @@ def boot():
             )
         )
 
-    def fetch_code_and_cache():
-        (w / "cache").mkdir(exist_ok=True)
+    def fetch_code():
         pull(host, ssh, "code/", w / "vt")
-        hit_b2 = pull(host, ssh, f"cache/gpu/{gpu_cache_b2}", w / "cache" / "inductor-b2.tar", tries=1)
-        hit_b1 = pull(host, ssh, f"cache/gpu/{gpu_cache_b1}", w / "cache" / "inductor-b1.tar", tries=1)
-        for name, hit in (("inductor-b2.tar", hit_b2), ("inductor-b1.tar", hit_b1)):
-            if hit:
-                with tarfile.open(w / "cache" / name) as t:
-                    t.extractall(Path("/tmp"), filter="tar")
-                (w / "cache" / name).unlink(missing_ok=True)
-        return hit_b2, hit_b1
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         f_hf = pool.submit(fetch_hf)
-        f_code = pool.submit(fetch_code_and_cache)
+        f_code = pool.submit(fetch_code)
         store = f_hf.result()
-        hit_b2, hit_b1 = f_code.result()
+        f_code.result()
 
     sys.path[:0] = ["/opt/dots.tts/src", str(w / "vt")]
     os.chdir(w / "vt")
@@ -108,51 +140,28 @@ def boot():
     STATE["store"] = store
     STATE["gpu"] = gpu
     STATE["host"] = host
-    STATE["hit_b2"] = hit_b2
-    STATE["hit_b1"] = hit_b1
-
-    warm_batch(DEFAULT_BATCH, vdir, s)
+    STATE["ssh"] = ssh
     STATE["boot_seconds"] = round(time.time() - started, 1)
-    print(f"shared voice worker ready in {STATE['boot_seconds']}s on {gpu}, cache b2={hit_b2} b1={hit_b1}", flush=True)
+    print(f"shared voice worker booted in {STATE['boot_seconds']}s on {gpu}", flush=True)
 
 
-def save_cache(filename):
-    try:
-        tar = Path("/workspace/cache") / filename
-        tar.parent.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(tar, "w") as t:
-            t.add("/tmp/torchinductor_root", arcname="torchinductor_root")
-        up = ssh_for("vt_cache", "VT_CACHE_KEY")
-        done = subprocess.run(["rsync", "-a", "-e", up, str(tar), f"{STATE['host']}:{filename}"]).returncode == 0
-        tar.unlink(missing_ok=True)
-        print(f"compile cache {filename} {'saved' if done else 'not saved'}", flush=True)
-    except Exception as e:
-        print(f"compile cache save skipped: {e}", flush=True)
-
-
-def warm_batch(batch, vdir, s):
+def warm_batch(batch, vdir, s, ref):
     if batch in STATE["warmed"]:
-        return
+        return 0.0
+    t0 = time.time()
+    hit = pull_cache(batch)
     if batch == 1:
-        STATE["renderer"].runtime.run_warmup()
-        STATE["warmed"].add(1)
-        if not STATE.get("hit_b1"):
-            STATE["hit_b1"] = True
-            save_cache(f"inductor-{STATE['gpu']}.tar")
+        STATE["renderer"].take("Warmup line.", 0, ref, 1, s.get("guidance", 1.0))
     else:
         from batchgen import warm
 
-        name = s.get("ref")
-        d = vdir / "refs"
-        if name and (d / f"{name}.txt").exists():
-            warm_ref = (d / f"{name}.wav", (d / f"{name}.txt").read_text(encoding="utf-8").strip())
-        else:
-            warm_ref = (vdir / "ref.wav", (vdir / "ref.txt").read_text(encoding="utf-8").strip())
-        warm(STATE["renderer"].runtime, warm_ref, batch, s.get("guidance", 1.0))
-        STATE["warmed"].add(batch)
-        if batch == 2 and not STATE.get("hit_b2"):
-            STATE["hit_b2"] = True
-            save_cache(f"inductor-{STATE['gpu']}-b2.tar")
+        warm(STATE["renderer"].runtime, ref, batch, s.get("guidance", 1.0))
+    STATE["warmed"].add(batch)
+    elapsed = round(time.time() - t0, 1)
+    print(f"warmed batch={batch} in {elapsed}s (cache_hit={hit})", flush=True)
+    if not hit and batch in (1, 2):
+        save_cache(batch)
+    return elapsed
 
 
 def flac(audio):
@@ -191,7 +200,7 @@ def handler(job):
     batch = settings.get("batch", 1)
     if not isinstance(batch, int) or not 1 <= batch <= 32:
         raise ValueError("batch must be an int from 1 to 32")
-    warm_batch(batch, vdir, settings)
+    warm_s = warm_batch(batch, vdir, settings, ref)
     started = time.time()
     r = STATE["renderer"]
     audio, scored, pick = r.best(
@@ -212,7 +221,7 @@ def handler(job):
         "pick": pick,
         "scored": json.loads(json.dumps(scored, default=float)),
         "seconds": round(time.time() - started, 2),
-        "boot_seconds": STATE["boot_seconds"] if cold else 0,
+        "boot_seconds": round(STATE["boot_seconds"] + warm_s, 1) if cold else round(warm_s, 1),
         "store": "ghcr+hf",
         "gpu": torch.cuda.get_device_name(0),
     }
